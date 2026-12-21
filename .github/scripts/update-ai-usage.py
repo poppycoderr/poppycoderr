@@ -138,6 +138,7 @@ def collect_codex(root: Path, state_db: Path, saved: dict) -> tuple[int, int, in
     for session_id, thread in threads.items():
         old = saved.get(session_id)
         baseline_known = True
+        estimated_after_cutoff = None
         comparable_before = None
         if thread.created > CARRIED_THROUGH:
             baseline = 0
@@ -148,16 +149,21 @@ def collect_codex(root: Path, state_db: Path, saved: dict) -> tuple[int, int, in
         elif thread.updated and thread.updated <= CARRIED_THROUGH:
             baseline = thread.total
         else:
-            # A cumulative total for a thread spanning the historical cutoff
-            # cannot tell us how much usage was already in the published card.
-            baseline = thread.total
+            # Split the first observed cumulative total at the historical
+            # cutoff using the thread's average token rate over its lifetime.
             baseline_known = False
+            baseline = old["baseline"] if old else thread.total
+            if old and old.get("estimated_after_cutoff") is not None:
+                estimated_after_cutoff = old["estimated_after_cutoff"]
+            elif not (old and old["baseline_known"]) and thread.created < CARRIED_THROUGH < thread.updated:
+                post_cutoff_fraction = (thread.updated - CARRIED_THROUGH) / (thread.updated - thread.created)
+                estimated_after_cutoff = round(baseline * post_cutoff_fraction)
+                baseline -= estimated_after_cutoff
 
         if old:
-            if not baseline_known:
-                baseline, baseline_known = old["baseline"], old["baseline_known"]
-            elif old["baseline_known"]:
+            if old["baseline_known"]:
                 baseline = max(baseline, old["baseline"])
+                baseline_known = True
 
         log_input = log_cached = 0
         if comparable_before is not None and thread.after:
@@ -166,6 +172,7 @@ def collect_codex(root: Path, state_db: Path, saved: dict) -> tuple[int, int, in
         saved[session_id] = {
             "baseline": baseline,
             "baseline_known": baseline_known,
+            "estimated_after_cutoff": estimated_after_cutoff,
             "total": max(thread.total, old["total"] if old else 0),
             "log_input": max(log_input, old["log_input"] if old else 0),
             "log_cached": max(log_cached, old["log_cached"] if old else 0),
@@ -199,7 +206,7 @@ def compact(value: int) -> str:
 def render(total: int, tracked_days: int, cache_reuse: float, updated: str) -> str:
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 150" role="img" aria-labelledby="title desc">
   <title id="title">AI-assisted engineering activity</title>
-  <desc id="desc">AI engineering usage through {updated}, showing the estimated historical aggregate plus recorded additional tokens, days tracked and cache reuse from available token breakdowns. Some older records are unavailable. No prompts or source paths are published.</desc>
+  <desc id="desc">AI engineering usage through {updated}, showing historical and recorded token totals, including estimates based on average usage for incomplete records, days tracked and cache reuse from available logs. No prompts or source paths are published.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0A0D12"/>
@@ -230,7 +237,7 @@ def render(total: int, tracked_days: int, cache_reuse: float, updated: str) -> s
   </g>
 
   <path d="M350 34V104M587 34V104M842 34V104" stroke="#E6EDF3" stroke-opacity=".08"/>
-  <text x="1158" y="128" text-anchor="end" fill="#3D4654" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">historical estimate + recorded usage · aggregate metadata only</text>
+  <text x="1158" y="128" text-anchor="end" fill="#3D4654" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">recorded and estimated usage · aggregate metadata only</text>
 </svg>
 '''
 
@@ -262,10 +269,13 @@ def main() -> None:
         f"Generated {args.output}: {compact(total)} tokens through {date.today()}, "
         f"{display_days} tracked days, {cache_reuse:.1f}% cache reused"
     )
-    print(f"Recorded since historical snapshot: Claude {claude_total:,}, Codex {codex_total:,}")
+    print(f"Usage since historical snapshot: Claude {claude_total:,}, Codex {codex_total:,}")
     unknown = [thread for thread in ledger["codex"].values() if not thread["baseline_known"]]
     if unknown:
-        print(f"Codex threads with unknown cutoff totals: {len(unknown)}")
+        estimated = [thread["estimated_after_cutoff"] for thread in unknown if thread.get("estimated_after_cutoff") is not None]
+        print(f"Estimated cutoff split for {len(estimated)} Codex threads: {sum(estimated):,} additional tokens")
+        if len(estimated) < len(unknown):
+            print(f"Codex threads still missing cutoff totals: {len(unknown) - len(estimated)}")
 
 
 if __name__ == "__main__":
