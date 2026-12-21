@@ -5,15 +5,20 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date
+import sqlite3
+import tempfile
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 
 
-# Prior usage carried forward as an immutable aggregate. New local usage is
-# added on each refresh without recalculating this earlier activity.
-LOCAL_LOG_START = date(2026, 8, 11)
-CARRIED_TOKEN_TOTAL = 56_113_943_911
-CARRIED_DAY_COUNT = 587
+# Preserve the rounded aggregate published in 24f15dc. Older local logs have
+# been removed and cannot reproduce that figure. Count only observable usage
+# beyond that snapshot, without double-counting repeated Claude responses.
+CARRIED_THROUGH = datetime.fromisoformat("2026-10-23T00:41:04+00:00").timestamp()
+CARRIED_DATE = date(2026, 10, 23)
+CARRIED_TOKEN_TOTAL = 70_760_000_000
+CARRIED_DAY_COUNT = 661
 
 
 def number(value: object) -> int:
@@ -25,75 +30,163 @@ def read_jsonl(path: Path):
         with path.open(encoding="utf-8", errors="ignore") as stream:
             for line in stream:
                 try:
-                    yield json.loads(line)
+                    entry = json.loads(line)
+                    if isinstance(entry, dict):
+                        yield entry
                 except (json.JSONDecodeError, TypeError):
                     continue
     except OSError:
         return
 
 
-def collect_claude(root: Path, active_days: set[str]) -> dict[str, int]:
-    totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-    if not root.is_dir():
-        return totals
+def timestamp(value: object) -> float:
+    if not isinstance(value, str):
+        return 0
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return instant.timestamp() if instant.tzinfo else 0
+    except ValueError:
+        return 0
 
+
+def collect_claude(root: Path, messages: dict) -> tuple[int, int, int]:
     for path in root.rglob("*.jsonl"):
         for entry in read_jsonl(path):
             message = entry.get("message")
             usage = message.get("usage") if isinstance(message, dict) else None
             if not isinstance(usage, dict):
                 continue
-
-            values = {
-                "input": number(usage.get("input_tokens")),
-                "output": number(usage.get("output_tokens")),
-                "cache_read": number(usage.get("cache_read_input_tokens")),
-                "cache_write": number(usage.get("cache_creation_input_tokens")),
-            }
-            if not any(values.values()):
+            message_id = message.get("id")
+            instant = timestamp(entry.get("timestamp"))
+            if not isinstance(message_id, str) or not instant:
                 continue
-
-            for key, value in values.items():
-                totals[key] += value
-            timestamp = entry.get("timestamp")
-            if timestamp:
-                active_days.add(str(timestamp)[:10])
-
-    return totals
-
-
-def collect_codex(root: Path, active_days: set[str]) -> dict[str, int]:
-    totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-    if not root.is_dir():
-        return totals
-
-    for path in root.rglob("*.jsonl"):
-        highest: dict[str, object] | None = None
-        days_for_session: set[str] = set()
-
-        for entry in read_jsonl(path):
-            payload = entry.get("payload")
-            info = payload.get("info") if isinstance(payload, dict) else None
-            usage = info.get("total_token_usage") if isinstance(info, dict) else None
-            if not isinstance(usage, dict):
+            values = [
+                number(usage.get("input_tokens")),
+                number(usage.get("output_tokens")),
+                number(usage.get("cache_read_input_tokens")),
+                number(usage.get("cache_creation_input_tokens")),
+            ]
+            if not any(values):
                 continue
+            # One API response can appear on several transcript lines, even
+            # in different sessions. Keep its earliest timestamp and usage.
+            old = messages.get(message_id)
+            if old:
+                instant = min(instant, old[0])
+                values = max(values, old[1:], key=sum)
+            messages[message_id] = [instant, *values]
 
-            if highest is None or number(usage.get("total_tokens")) > number(highest.get("total_tokens")):
-                highest = usage
-            timestamp = entry.get("timestamp")
-            if timestamp:
-                days_for_session.add(str(timestamp)[:10])
+    total = comparable_input = cache_read = 0
+    for instant, fresh, output, cached, written in messages.values():
+        if instant > CARRIED_THROUGH:
+            total += fresh + output + cached + written
+            comparable_input += fresh + cached + written
+            cache_read += cached
+    return total, comparable_input, cache_read
 
-        if highest is None:
-            continue
 
-        totals["input"] += number(highest.get("input_tokens"))
-        totals["output"] += number(highest.get("output_tokens"))
-        totals["cache_read"] += number(highest.get("cached_input_tokens"))
-        totals["cache_write"] += number(highest.get("cache_write_input_tokens"))
-        active_days.update(days_for_session)
+@dataclass
+class CodexThread:
+    created: float
+    updated: float = 0
+    total: int = 0
+    before: tuple[int, int, int] | None = None
+    after: tuple[int, int, int] | None = None
 
-    return totals
+    def observe(self, instant: float, usage: dict) -> None:
+        counts = (
+            number(usage.get("input_tokens")) + number(usage.get("output_tokens")),
+            number(usage.get("input_tokens")),
+            number(usage.get("cached_input_tokens")),
+        )
+        self.total = max(self.total, counts[0])
+        self.updated = max(self.updated, instant)
+        if instant <= CARRIED_THROUGH:
+            self.before = max(self.before or counts, counts)
+        else:
+            self.after = max(self.after or counts, counts)
+
+
+def collect_codex(root: Path, state_db: Path, saved: dict) -> tuple[int, int, int]:
+    threads: dict[str, CodexThread] = {}
+    if state_db.is_file():
+        # Desktop retains usage in SQLite even after the rollout is gone.
+        with sqlite3.connect(state_db.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            for session_id, created, updated, total in db.execute(
+                "SELECT id, created_at, updated_at, tokens_used FROM threads"
+            ):
+                threads[session_id] = CodexThread(created, updated, total)
+
+    for directory in (root, root.parent / "archived_sessions"):
+        for path in directory.rglob("*.jsonl"):
+            thread = None
+            for entry in read_jsonl(path):
+                payload = entry.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if entry.get("type") == "session_meta":
+                    session_id = payload.get("id")
+                    created = timestamp(payload.get("timestamp") or entry.get("timestamp"))
+                    if isinstance(session_id, str) and created:
+                        thread = threads.setdefault(session_id, CodexThread(created))
+                info = payload.get("info")
+                usage = info.get("total_token_usage") if isinstance(info, dict) else None
+                instant = timestamp(entry.get("timestamp"))
+                if thread and isinstance(usage, dict) and instant:
+                    thread.observe(instant, usage)
+
+    for session_id, thread in threads.items():
+        old = saved.get(session_id)
+        baseline_known = True
+        comparable_before = None
+        if thread.created > CARRIED_THROUGH:
+            baseline = 0
+            comparable_before = (0, 0, 0)
+        elif thread.before:
+            baseline = thread.before[0]
+            comparable_before = thread.before
+        elif thread.updated and thread.updated <= CARRIED_THROUGH:
+            baseline = thread.total
+        else:
+            # A cumulative total for a thread spanning the historical cutoff
+            # cannot tell us how much usage was already in the published card.
+            baseline = thread.total
+            baseline_known = False
+
+        if old:
+            if not baseline_known:
+                baseline, baseline_known = old["baseline"], old["baseline_known"]
+            elif old["baseline_known"]:
+                baseline = max(baseline, old["baseline"])
+
+        log_input = log_cached = 0
+        if comparable_before is not None and thread.after:
+            log_input = max(thread.after[1] - comparable_before[1], 0)
+            log_cached = max(thread.after[2] - comparable_before[2], 0)
+        saved[session_id] = {
+            "baseline": baseline,
+            "baseline_known": baseline_known,
+            "total": max(thread.total, old["total"] if old else 0),
+            "log_input": max(log_input, old["log_input"] if old else 0),
+            "log_cached": max(log_cached, old["log_cached"] if old else 0),
+        }
+
+    return (
+        sum(max(thread["total"] - thread["baseline"], 0) for thread in saved.values()),
+        sum(thread["log_input"] for thread in saved.values()),
+        sum(thread["log_cached"] for thread in saved.values()),
+    )
+
+
+def save_ledger(path: Path, ledger: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep previously recorded metadata even when the CLI cleans up logs.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
+    ) as stream:
+        json.dump(ledger, stream, separators=(",", ":"))
+        temporary = Path(stream.name)
+    temporary.replace(path)
 
 
 def compact(value: int) -> str:
@@ -106,7 +199,7 @@ def compact(value: int) -> str:
 def render(total: int, tracked_days: int, cache_reuse: float, updated: str) -> str:
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 150" role="img" aria-labelledby="title desc">
   <title id="title">AI-assisted engineering activity</title>
-  <desc id="desc">AI engineering usage through {updated}, showing tokens processed, days tracked and cache reuse. No prompts or source paths are published.</desc>
+  <desc id="desc">AI engineering usage through {updated}, showing the estimated historical aggregate plus recorded additional tokens, days tracked and cache reuse from available token breakdowns. Some older records are unavailable. No prompts or source paths are published.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0A0D12"/>
@@ -133,11 +226,11 @@ def render(total: int, tracked_days: int, cache_reuse: float, updated: str) -> s
     <text x="715" y="64" text-anchor="middle" fill="#F0F3F6" font-size="28" font-weight="600">{tracked_days}</text>
     <text x="715" y="88" text-anchor="middle" fill="#6E7681" font-size="11" letter-spacing="1.4">DAYS TRACKED</text>
     <text x="970" y="64" text-anchor="middle" fill="#F0F3F6" font-size="28" font-weight="600">{cache_reuse:.1f}%</text>
-    <text x="970" y="88" text-anchor="middle" fill="#6E7681" font-size="11" letter-spacing="1.4">CACHE REUSED</text>
+    <text x="970" y="88" text-anchor="middle" fill="#6E7681" font-size="11" letter-spacing="1.4">CACHE REUSED (LOGS)</text>
   </g>
 
   <path d="M350 34V104M587 34V104M842 34V104" stroke="#E6EDF3" stroke-opacity=".08"/>
-  <text x="1158" y="128" text-anchor="end" fill="#3D4654" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">aggregate metadata only · no prompts or source paths</text>
+  <text x="1158" y="128" text-anchor="end" fill="#3D4654" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">historical estimate + recorded usage · aggregate metadata only</text>
 </svg>
 '''
 
@@ -147,18 +240,20 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[2] / "assets" / "ai-usage.svg")
     parser.add_argument("--claude-root", type=Path, default=Path.home() / ".claude" / "projects")
     parser.add_argument("--codex-root", type=Path, default=Path.home() / ".codex" / "sessions")
+    parser.add_argument("--codex-state", type=Path)
+    parser.add_argument("--ledger", type=Path, default=Path(__file__).resolve().parents[2] / ".ai-usage-ledger.json")
     args = parser.parse_args()
 
-    active_days: set[str] = set()
-    claude = collect_claude(args.claude_root, active_days)
-    codex = collect_codex(args.codex_root, active_days)
-
-    claude_total = sum(claude.values())
-    codex_total = codex["input"] + codex["output"]
+    ledger = json.loads(args.ledger.read_text(encoding="utf-8")) if args.ledger.is_file() else {"claude": {}, "codex": {}}
+    claude_total, claude_input, claude_cached = collect_claude(args.claude_root, ledger["claude"])
+    codex_total, codex_input, codex_cached = collect_codex(
+        args.codex_root, args.codex_state or args.codex_root.parent / "state_5.sqlite", ledger["codex"]
+    )
+    save_ledger(args.ledger, ledger)
     total = CARRIED_TOKEN_TOTAL + claude_total + codex_total
-    display_days = CARRIED_DAY_COUNT + (date.today() - LOCAL_LOG_START).days + 1
-    comparable_input = claude["input"] + claude["cache_read"] + claude["cache_write"] + codex["input"]
-    cache_reused = claude["cache_read"] + codex["cache_read"]
+    display_days = CARRIED_DAY_COUNT + (date.today() - CARRIED_DATE).days
+    comparable_input = claude_input + codex_input
+    cache_reused = claude_cached + codex_cached
     cache_reuse = 100 * cache_reused / comparable_input if comparable_input else 0
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +262,10 @@ def main() -> None:
         f"Generated {args.output}: {compact(total)} tokens through {date.today()}, "
         f"{display_days} tracked days, {cache_reuse:.1f}% cache reused"
     )
+    print(f"Recorded since historical snapshot: Claude {claude_total:,}, Codex {codex_total:,}")
+    unknown = [thread for thread in ledger["codex"].values() if not thread["baseline_known"]]
+    if unknown:
+        print(f"Codex threads with unknown cutoff totals: {len(unknown)}")
 
 
 if __name__ == "__main__":

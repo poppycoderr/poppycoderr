@@ -27,3 +27,5 @@ hs_err_pid*
 replay_pid*
 .idea/
 target/
+.ai-usage-ledger.json
+.ai-usage-ledger.json.*.tmp
